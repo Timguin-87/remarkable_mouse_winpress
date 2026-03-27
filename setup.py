@@ -16,14 +16,19 @@ setup(
     entry_points={
         'console_scripts': [
             'remarkable-mouse = remarkable_mouse.remarkable_mouse:main',
-            'remouse = remarkable_mouse.remarkable_mouse:main'
-        ]
+            'remouse = remarkable_mouse.remarkable_mouse:main',
+        ],
+        'gui_scripts': [
+            'remouse-tray = remarkable_mouse.tray_app:main',
+        ],
     },
     install_requires=[
         'paramiko',
         'libevdev',
         'pynput',
-        'screeninfo'
+        'screeninfo',
+        'pystray',
+        'Pillow',
     ],
     classifiers=[
         "Programming Language :: Python :: 3",

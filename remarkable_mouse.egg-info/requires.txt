@@ -1,0 +1,6 @@
+paramiko
+libevdev
+pynput
+screeninfo
+pystray
+Pillow
