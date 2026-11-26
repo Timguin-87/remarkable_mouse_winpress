@@ -13,6 +13,8 @@ import paramiko
 import paramiko.agent
 import paramiko.config
 
+from remarkable_mouse.ssh_stream import tune_connection
+
 logging.basicConfig(format='%(message)s')
 log = logging.getLogger('remouse')
 
@@ -96,6 +98,10 @@ def open_rm_inputs(*, address, key, password):
         disabled_algorithms=dict(pubkeys=["rsa-sha2-512", "rsa-sha2-256"])
     )
 
+    # Acknowledge every segment at once so the tablet's small writes are not
+    # held back by Nagle + delayed ACK (smooth finger input).
+    tune_connection(client)
+
     session = client.get_transport().open_session()
 
     paramiko.agent.AgentRequestHandler(session)
@@ -122,7 +128,8 @@ def open_rm_inputs(*, address, key, password):
     touch = client.exec_command('cat ' + touch_file)[1]
     button = client.exec_command('cat ' + button_file)[1]
 
-    return {'pen': pen, 'touch': touch, 'button': button}
+    model = 'rm1' if pen_file == '/dev/input/event0' else 'rm2'
+    return {'pen': pen, 'touch': touch, 'button': button, 'model': model}
 
 
 def main():
@@ -142,8 +149,17 @@ def main():
         parser.add_argument('--threshold', metavar='THRESH', default=600, type=int, help="stylus pressure threshold (default 600)")
         parser.add_argument('--evdev', action='store_true', default=False, help="use evdev to support pen pressure (requires root, Linux only)")
         parser.add_argument('--pen', action='store_true', default=False, help="use pen input to support pen pressure in windows")
+        parser.add_argument('--touch', action='store_true', default=False, help="with --pen: also forward finger touches as Windows touch input")
+        parser.add_argument('--trackpad', action='store_true', default=False, help="with --pen: use finger touches as a trackpad (relative cursor, tap to click, two-finger scroll and pinch)")
+        parser.add_argument('--eraser-key', type=str, default=None, metavar='KEY', help="with --pen: key that turns the pen into an eraser (e.g. tab, f8, capslock)")
+        parser.add_argument('--mouse-key', type=str, default=None, metavar='KEY', help="with --pen: key that turns the pen into a mouse")
+        parser.add_argument('--key-mode', default='hold', choices=['hold', 'toggle'], help="how the modifier keys work (default hold)")
+        parser.add_argument('--follow-cursor', action='store_true', default=False, help="map to the monitor under the mouse cursor, chosen each time the pen comes near (overrides --monitor)")
 
         args = parser.parse_args()
+        if args.follow_cursor:
+            from remarkable_mouse.common import FOLLOW_CURSOR
+            args.monitor = FOLLOW_CURSOR
 
         if args.debug:
             log.setLevel(logging.DEBUG)
@@ -167,9 +183,25 @@ def main():
 
         elif args.pen:
             from remarkable_mouse.pen import read_tablet
+            extra = {'touch': 'trackpad' if args.trackpad else ('touch' if args.touch else 'off')}
+            if args.eraser_key or args.mouse_key:
+                from remarkable_mouse.hotkeys import KeyListener, ModifierState, parse_key, default_bindings
+                bindings = default_bindings()
+                for kind, text in (('eraser', args.eraser_key), ('mouse', args.mouse_key)):
+                    if text:
+                        vk, name = parse_key(text)
+                        bindings[kind].update(vk=vk, name=name, mode=args.key_mode)
+                        print(f"{kind.capitalize()} modifier: {name} ({args.key_mode})")
+                    else:
+                        bindings[kind].update(vk=None, name='')
+                state = ModifierState()
+                KeyListener(state, lambda: bindings).start()
+                extra['modifiers'] = state
 
         else:
             from remarkable_mouse.pynput import read_tablet
+
+        extra = locals().get('extra', {})
 
         read_tablet(
             rm_inputs,
@@ -178,6 +210,7 @@ def main():
             region=args.region,
             threshold=args.threshold,
             mode=args.mode,
+            **extra,
         )
 
     except PermissionError:

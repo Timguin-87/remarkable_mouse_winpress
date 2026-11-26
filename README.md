@@ -1,8 +1,77 @@
 # remarkable_mouse with pressure and tilt for Windows
 
-While using the excellent remarkable mouse from Evidlo I needed to have pressure sensitivity for Windows. Builds as an exe with a tray tool now. I don't really know how to code but following the logic an through online searches came to a solution. It is probably not pretty, but it works and it also enables tilt in Windows by creating a virtual pen injection. Use the --pen flag to load this mode. Would be great of someone would take this and implement it correctly.
+While using the excellent remarkable mouse from Evidlo I needed to have pressure sensitivity for Windows. I don't really know how to code but following the logic an through online searches came to a solution. It is probably not pretty, but it works and it also enables tilt in Windows by creating a virtual pen injection. Use the --pen flag to load this mode. Would be great of someone would take this, implement it correctly and create a tray tool out of it with some options (switch windows during usage for instance).
 
 You can download a zip of this repo and install with 'pip install path-to-zip'.
+
+## Pen and touch on Windows
+
+The tray app (and `remouse --pen`) replays the tablet as a real Windows pen:
+pressure, tilt, hover, and the eraser end of a Marker Plus. Pen-down follows the
+tablet's own contact switch, so light strokes register and strokes start where
+the tip lands. The `--threshold` value is only used as a fallback for streams
+without contact events.
+
+**Touch input** in the tray menu (or `--touch` / `--trackpad` with `--pen`) decides
+what the finger touch panel does:
+
+- **Touch**: fingers become Windows touch contacts, like a Wacom tablet with touch.
+  Windows and the apps handle pinch, pan, rotate and selection natively, so apps
+  that treat pen input as ink (Whiteboard, OneNote) can be panned with a finger.
+  Finger positions are absolute: a finger lands where the pen would.
+- **Trackpad**: fingers move the cursor relatively, like a laptop touchpad. One
+  finger moves, a tap clicks, a double tap with the second touch held drags (the
+  button stays down until that finger lifts; holding it at the panel's border
+  keeps the cursor moving in that direction so a drag can go further than the
+  panel), two fingers
+  scroll (the content follows the fingers), two fingers moving apart or together
+  zoom (sent as Ctrl+wheel, which is
+  what Windows sends for touchpad pinch), a two-finger tap right-clicks.
+  Windows has no way to feed its own precision-touchpad engine without a kernel
+  driver, so these gestures are recognised by remouse itself. The trackpad uses
+  the whole panel at one uniform scale (a circle on the panel is a circle on
+  screen) and follows the orientation setting; the monitor mapping mode and
+  padding do not apply to it.
+- **Off**.
+
+In both modes touch is ignored while the pen is near the surface and briefly after
+it leaves (a quarter second in touch mode, where Windows itself cancels earlier
+contacts; a tenth of a second in trackpad mode), and contacts the size of a palm
+(the panel reports the contact size) are rejected outright, so a resting hand
+neither moves nor clicks.
+
+The **Monitor** menu has a *Follow the mouse cursor* entry (`--follow-cursor` on the
+command line): the pen maps to whichever monitor the cursor is on, decided each time
+the pen comes near the tablet. Lift the pen, move the cursor to another monitor with
+the trackpad, bring the pen back and it draws there. Touch follows the same choice.
+
+**Modifier keys** (tray menu, or `--eraser-key` / `--mouse-key` / `--key-mode`)
+turn the pen into something else while a key is held, or after a press when set
+to toggle:
+
+- **Eraser** (default **Tab**): the tip acts as the eraser end, so apps switch to
+  erasing by themselves.
+- **Mouse** (default **Caps Lock**): the pen drives the normal mouse pointer with a
+  left click on contact, so apps honour whatever tool you selected (for example
+  Select or Pan in Whiteboard). The eraser key does nothing in mouse mode.
+
+Use *Record key...* to pick any key. While the tablet is connected a bound key is
+reserved for remouse and does not reach other programs (Caps Lock will not toggle
+capitals); combinations with Ctrl, Alt or Win still pass through, and when not
+connected every key behaves normally.
+
+`tests/test_pen.py` and `tests/test_hotkeys.py` cover the pointer, trackpad and key
+logic without a tablet; `tests/live_pointer_check.py` and `tests/live_hotkey_check.py`
+inject into the real Windows input stack to show what it delivers.
+
+## Building the Windows tray exe
+
+Run `Build_exe.bat`. It creates a private virtual environment (`.venv-build`),
+installs the packages listed in `requirements-build.txt`, generates the icon and
+runs PyInstaller. The result is `dist
+emouse-tray.exe`: a single file that
+bundles Python and every dependency, so it runs on a Windows 10/11 PC that has
+no Python installed.
 
 # remarkable_mouse
 

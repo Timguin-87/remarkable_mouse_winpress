@@ -1,0 +1,7 @@
+# Packages needed to build dist\remouse-tray.exe.
+# Build_exe.bat installs these into a private virtual environment (.venv-build).
+pyinstaller
+paramiko
+screeninfo
+pystray
+Pillow

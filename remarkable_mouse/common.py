@@ -12,6 +12,25 @@ log = logging.getLogger('remouse')
 wacom_max_y = 15725
 wacom_max_x = 20967
 
+# Special monitor_num values
+ALL_MONITORS  = -1   # map across the whole virtual desktop
+FOLLOW_CURSOR = -2   # map to the monitor under the mouse cursor (re-evaluated when the pen comes near)
+
+def monitor_under_cursor(monitors=None):
+    """The monitor containing the mouse cursor (Windows), or None."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        pt = wintypes.POINT()
+        if not ctypes.windll.user32.GetCursorPos(ctypes.byref(pt)):
+            return None
+    except Exception:
+        return None
+    for m in (monitors if monitors is not None else get_monitors()):
+        if m.x <= pt.x < m.x + m.width and m.y <= pt.y < m.y + m.height:
+            return m
+    return None
+
 def get_monitor(region, monitor_num, orientation):
     """ Get info of where we want to map the tablet to
 
@@ -26,13 +45,12 @@ def get_monitor(region, monitor_num, orientation):
         (width, height): total size of all screens put together
     """
 
-    # compute size of box encompassing all screens
-    max_x, max_y = 0, 0
-    for m in get_monitors():
-        x = m.x + m.width
-        y = m.y + m.height
-        max_x = max(x, max_x)
-        max_y = max(y, max_y)
+    # compute bounding box of all screens (virtual desktop)
+    all_monitors = get_monitors()
+    min_x = min(m.x for m in all_monitors)
+    min_y = min(m.y for m in all_monitors)
+    max_x = max(m.x + m.width  for m in all_monitors)
+    max_y = max(m.y + m.height for m in all_monitors)
 
     if region:
         x, y, width, height = get_region(orientation)
@@ -40,8 +58,17 @@ def get_monitor(region, monitor_num, orientation):
             x, y, width, height,
             name="Fake monitor from region selection"
         )
+    elif monitor_num == FOLLOW_CURSOR:
+        monitor = monitor_under_cursor(all_monitors) or all_monitors[0]
+    elif monitor_num == ALL_MONITORS:
+        # Special value: map tablet across the entire virtual desktop
+        monitor = Monitor(
+            min_x, min_y,
+            max_x - min_x, max_y - min_y,
+            name="All monitors combined"
+        )
     else:
-        monitor = get_monitors()[monitor_num]
+        monitor = all_monitors[monitor_num]
 
     log.debug(f"Chose monitor: {monitor}")
     log.debug(f"Screen size: ({max_x}, {max_y})")
