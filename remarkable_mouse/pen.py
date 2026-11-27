@@ -616,35 +616,52 @@ class Trackpad:
     """
     Turns finger contacts into relative mouse input, like a laptop touchpad.
 
-    One finger moves the cursor; a quick tap clicks; a tap followed at once
-    by touch-and-move drags.  Two fingers moving together scroll (vertically
-    and horizontally); two fingers moving apart or together zoom, sent as
-    Ctrl+wheel, which is what Windows itself produces for touchpad pinch; a
-    quick two-finger tap right-clicks.  Takes the same frame() contacts as
-    TouchInjector, so palm rejection applies unchanged.
+    One finger moves the cursor.  Taps follow the Windows precision-touchpad
+    model ("tap twice and drag"): when a tap lifts, the left button goes down
+    and is held open for DRAG_WINDOW seconds.  If nothing follows, it is
+    released, which completes the click.  If a second touch lands in that
+    time the same press simply continues: moving or holding that finger is a
+    drag (one continuous press, so nothing is clicked before the drag), and
+    lifting it again quickly makes a double-click.
+
+    Two fingers moving together scroll, vertically and horizontally; two
+    fingers moving against each other zoom, sent as Ctrl+wheel, which is what
+    Windows itself produces for touchpad pinch; a quick two-finger tap
+    right-clicks.  Takes the same frame() contacts as TouchInjector, so palm
+    rejection applies unchanged.
     """
 
-    TAP_TIME           = 0.25   # s: a shorter contact with little movement is a tap
-    TAP_DIST           = 12.0   # px of movement allowed for a tap
-    DRAG_WINDOW        = 0.35   # s after a tap in which a new touch is a drag candidate
-    # A drag candidate presses the button only once the cursor has moved this
-    # far (outside Windows' 4 px double-click rectangle) or the finger has been
-    # held longer than the double-click time; otherwise Windows would take the
-    # press for a double-click (which opens files).  A quick second tap is
-    # still a double-click.
-    DRAG_START_PX      = 6
+    TAP_TIME           = 0.25   # s: a shorter contact that stays in place is a tap
+    TAP_DIST           = 12.0   # px a finger may stray from where it landed and still be a tap
+    # After a tap the press is held open this long for a second touch (tap and
+    # drag, double tap).  It is also how long a plain click's release is
+    # delayed, the same trade-off Windows makes for its own touchpads.
+    # Measured on a ThinkPad X9 (Sensel precision touchpad): the button goes
+    # down the moment the finger lifts and, if no second touch follows, is
+    # released 216 to 230 ms later; a second touch 138 ms after the tap
+    # continued the press as a drag, and a drag's button is released the
+    # moment its finger lifts.
+    DRAG_WINDOW        = 0.225
     GAIN               = 0.7    # cursor px per trackpad-plane px of finger movement, before acceleration
     ACCEL_DIST         = 10.0   # per-report movement (px) above which acceleration kicks in
     ACCEL_MAX          = 2.5    # maximum acceleration multiplier
     WHEEL_PER_PX       = 6.0    # wheel units per px of two-finger travel (120 = one notch)
     PINCH_WHEEL_PER_PX = 2.0    # wheel units per px of change in finger distance
-    DECIDE_DIST        = 15.0   # px of travel or spread before two fingers commit to scroll / pinch
+
+    # Scroll or pinch is decided from how each finger moved since it landed.
+    DECIDE_DIST        = 15.0   # px a finger must travel before two fingers commit
+    FOLLOW_FRACTION    = 0.35   # the slower finger counts as moving once it covers this share of the faster one's travel
+    # While scrolling, net travel along one axis that outweighs the other by
+    # RAIL_RATIO locks the scroll to that axis (wobble cancels out); diagonal
+    # movement stays free.
+    RAIL_RATIO         = 2.5
+    RAIL_DECAY         = 0.9    # per report: how quickly older travel stops counting
 
     # Edge motion: while dragging, a finger within EDGE_ZONE plane px of the
     # panel's border keeps the cursor moving towards that border at EDGE_SPEED
     # cursor px/s, so a drag can go further than the panel.  A plane px is
-    # about 0.11 mm on the panel, so the zone is roughly 5 mm wide.
-    EDGE_ZONE               = 50.0
+    # about 0.11 mm on the panel, so the zone is roughly 13 mm wide.
+    EDGE_ZONE               = 120.0
     EDGE_SPEED              = 500.0
     EDGE_INTERVAL           = 1 / 60
     EDGE_MOTION_WHEN_MOVING = False   # also while just moving the cursor (no button)
@@ -653,14 +670,15 @@ class Trackpad:
         """
         bounds: (width, height) of the plane the contacts are given in; None
                 disables edge motion.
-        timer:  run the background timer (edge motion, hold-to-drag); tests
-                drive tick() themselves instead.
+        timer:  run the background timer (tap release, hold-to-drag, edge
+                motion); tests drive tick() themselves instead.
         """
         self._mouse = mouse or MouseInjector()
         self._bounds = bounds
         self._pos: dict = {}          # pid -> (x, y) of fingers currently down
         self._gesture = None
-        self._last_tap = float('-inf')
+        # While set, the left button is down for a tap that awaits a second touch.
+        self._tap_deadline = None
         self._rem_x = self._rem_y = 0.0
         self._wheel_v = self._wheel_h = self._zoom_acc = 0.0
         self._edge_vec = (0.0, 0.0)
@@ -668,10 +686,6 @@ class Trackpad:
         self._lock = threading.Lock()
         self._wake = threading.Event()
         self._stop = False
-        try:
-            self.drag_hold_time = _user32.GetDoubleClickTime() / 1000 + 0.05
-        except Exception:
-            self.drag_hold_time = 0.55
         if timer:
             threading.Thread(target=self._tick_loop, name="remouse-trackpad", daemon=True).start()
 
@@ -688,6 +702,9 @@ class Trackpad:
         (x1, y1), (x2, y2) = pts[0], pts[1]
         return math.hypot(x2 - x1, y2 - y1)
 
+    def _button(self, down):
+        self._mouse.button(left=True, down=down)
+
     def frame(self, contacts, cancelled=()):
         """
         contacts: iterable of (pointer_id, x, y, is_down).  A pid in
@@ -700,18 +717,22 @@ class Trackpad:
             if self._needs_ticks():
                 self._wake.set()
 
-    # -- timer: edge motion and hold-to-drag ---------------------------------
+    # -- timer: tap release, hold-to-drag, edge motion ------------------------
 
     def _needs_ticks(self):
         g = self._gesture
-        return self._edge_vec != (0.0, 0.0) or (g is not None and g['kind'] == 'pending')
+        return (self._edge_vec != (0.0, 0.0) or self._tap_deadline is not None
+                or (g is not None and g['kind'] == 'drag_or_tap'))
 
     def tick(self, now, dt):
-        """Advance time-based behaviour: promote a held drag candidate, apply edge motion."""
+        """Advance time-based behaviour."""
         with self._lock:
+            if self._tap_deadline is not None and now >= self._tap_deadline:
+                self._tap_deadline = None
+                self._button(False)             # nothing followed the tap: the click completes
             g = self._gesture
-            if g is not None and g['kind'] == 'pending' and now - g['start'] >= self.drag_hold_time:
-                self._start_drag(g)
+            if g is not None and g['kind'] == 'drag_or_tap' and now - g['start'] >= self.TAP_TIME:
+                g['kind'] = 'drag'              # held too long for a second tap
                 self._update_edge()
             self.edge_tick(dt)
 
@@ -721,14 +742,14 @@ class Trackpad:
             self._wake.clear()
             last = time.monotonic()
             while not self._stop and self._needs_ticks():
-                time.sleep(self.EDGE_INTERVAL)
+                wait = self.EDGE_INTERVAL
+                deadline = self._tap_deadline
+                if deadline is not None:        # wake exactly when a held tap is due for release
+                    wait = min(wait, max(0.001, deadline - time.monotonic()))
+                time.sleep(wait)
                 now = time.monotonic()
                 self.tick(now, now - last)
                 last = now
-
-    def _start_drag(self, g):
-        g['kind'] = 'drag'
-        self._mouse.button(left=True, down=True)
 
     # -- edge motion ---------------------------------------------------------
 
@@ -790,35 +811,46 @@ class Trackpad:
         if g is None:
             if n == 0:
                 return
-            if n >= 2:
-                kind = 'two'                # undecided: scroll, pinch or right-click
-            elif now - self._last_tap < self.DRAG_WINDOW:
-                kind = 'pending'            # drag candidate: button pressed on move or hold
-            else:
-                kind = 'move'
-            self._gesture = {'kind': kind, 'start': now, 'moved': 0.0, 'spread': 0.0,
-                             'cursor_moved': 0.0, 'n': n, 'max': n,
-                             'ref': self._centroid(), 'dist': self._spread()}
+            held = False
+            if self._tap_deadline is not None:
+                # A touch while a tap's press is still held open.
+                in_time = now < self._tap_deadline
+                self._tap_deadline = None
+                if n == 1 and in_time:
+                    held = True                 # the same press continues: drag or double tap
+                else:
+                    self._button(False)         # finish that click first
+            kind = 'two' if n >= 2 else ('drag_or_tap' if held else 'move')
+            self._gesture = {'kind': kind, 'start': now, 'n': n, 'max': n, 'excursion': 0.0,
+                             'ref': self._centroid(), 'dist': self._spread(),
+                             'origin': dict(self._pos)}
             return
 
         if n == 0:
             self._end(g, now)
             return
 
-        if g['kind'] == 'pending' and now - g['start'] >= self.drag_hold_time:
-            self._start_drag(g)
-
         if n != g['n']:
             # Finger count changed: re-reference so the centroid jump is not
-            # treated as movement.  A second finger ends a one-finger move.
+            # treated as movement.  A second finger ends a one-finger gesture.
             g['n'] = n
             if n > g['max']:
                 g['max'] = n
-                if g['kind'] in ('move', 'pending'):
+                if g['kind'] == 'drag_or_tap':
+                    self._button(False)         # finish the held click
+                    g['kind'] = 'two'
+                elif g['kind'] == 'move':
                     g['kind'] = 'two'
             g['ref'] = self._centroid()
             g['dist'] = self._spread()
+            g['origin'] = dict(self._pos)
             return
+
+        # How far any finger has strayed from where it landed.
+        origin = g['origin']
+        for pid, (x, y) in self._pos.items():
+            ox, oy = origin.setdefault(pid, (x, y))
+            g['excursion'] = max(g['excursion'], math.hypot(x - ox, y - oy))
 
         if g['kind'] in ('two', 'scroll', 'pinch') and n < 2:
             return                      # a finger lifted: freeze until all are up
@@ -827,49 +859,83 @@ class Trackpad:
         rx, ry = g['ref']
         dx, dy = cx - rx, cy - ry
         g['ref'] = (cx, cy)
-        g['moved'] += math.hypot(dx, dy)
 
-        if g['kind'] in ('move', 'drag', 'pending'):
-            ix, iy = self._move(dx, dy)
-            if g['kind'] == 'pending':
-                g['cursor_moved'] += math.hypot(ix, iy)
-                if g['cursor_moved'] >= self.DRAG_START_PX:
-                    self._start_drag(g)
+        if g['kind'] == 'drag_or_tap':
+            if g['excursion'] < self.TAP_DIST and now - g['start'] < self.TAP_TIME:
+                return                  # may still be the second tap of a double-click: keep the cursor still
+            g['kind'] = 'drag'
+        if g['kind'] in ('move', 'drag'):
+            self._move(dx, dy)
             return
 
         d = self._spread()
         dd = d - g['dist']
         g['dist'] = d
-        g['spread'] += abs(dd)
 
         if g['kind'] == 'two':
-            if g['spread'] >= self.DECIDE_DIST and g['spread'] >= g['moved']:
-                g['kind'] = 'pinch'
-                self._mouse.key(VK_CONTROL, down=True)
-            elif g['moved'] >= self.DECIDE_DIST:
-                g['kind'] = 'scroll'
-            else:
+            kind = self._classify_two(g)
+            if kind is None:
                 return
+            g['kind'] = kind
+            if kind == 'pinch':
+                self._mouse.key(VK_CONTROL, down=True)
+            else:
+                # Start railed along the direction travelled so far.
+                pts = list(g['origin'].values())
+                ox = sum(p[0] for p in pts) / len(pts)
+                oy = sum(p[1] for p in pts) / len(pts)
+                g['ax'], g['ay'] = cx - ox, cy - oy
         if g['kind'] == 'scroll':
-            self._scroll(dx, dy)
+            self._scroll(g, dx, dy)
         else:
             self._zoom(dd)
 
+    def _classify_two(self, g):
+        """'scroll', 'pinch' or None (undecided) from how the first two fingers moved since they landed."""
+        ids = [pid for pid in self._pos if pid in g['origin']][:2]
+        if len(ids) < 2:
+            return None
+        (ax0, ay0), (bx0, by0) = g['origin'][ids[0]], g['origin'][ids[1]]
+        (ax, ay), (bx, by) = self._pos[ids[0]], self._pos[ids[1]]
+        v1x, v1y = ax - ax0, ay - ay0
+        v2x, v2y = bx - bx0, by - by0
+        m1, m2 = math.hypot(v1x, v1y), math.hypot(v2x, v2y)
+        big, small = max(m1, m2), min(m1, m2)
+        if big < self.DECIDE_DIST:
+            return None
+        if small >= self.FOLLOW_FRACTION * big:
+            # Both fingers are moving: together is a scroll, against each other a pinch.
+            return 'scroll' if v1x * v2x + v1y * v2y > 0 else 'pinch'
+        if big < 2 * self.DECIDE_DIST:
+            return None                 # one finger leads: give the other a moment to follow
+        # One finger rests: a pinch if the gap between them changed, otherwise a scroll.
+        gap0 = math.hypot(bx0 - ax0, by0 - ay0)
+        gap = math.hypot(bx - ax, by - ay)
+        return 'pinch' if abs(gap - gap0) >= self.DECIDE_DIST else 'scroll'
+
     def _end(self, g, now):
         self._gesture = None
-        duration = now - g['start']
-        is_tap = (duration < self.TAP_TIME and g['moved'] < self.TAP_DIST
-                  and g['spread'] < self.TAP_DIST and not g.get('cancelled'))
-        if g['kind'] == 'drag':
-            self._mouse.button(left=True, down=False)
-        elif g['kind'] in ('move', 'pending'):
-            if is_tap:                  # a quick second tap: Windows sees a double-click
-                self._mouse.click(left=True)
-                self._last_tap = now
-        elif g['kind'] == 'two':
-            if is_tap and g['max'] == 2:
+        quick = (now - g['start'] < self.TAP_TIME and g['excursion'] < self.TAP_DIST
+                 and not g.get('cancelled'))
+        kind = g['kind']
+        if kind == 'drag':
+            self._button(False)
+        elif kind == 'drag_or_tap':
+            self._button(False)                 # the press held since the first tap
+            if quick:
+                # A second tap: release and press again, which Windows counts
+                # as a double-click, and hold that press open in turn.
+                self._button(True)
+                self._tap_deadline = now + self.DRAG_WINDOW
+        elif kind == 'move':
+            if quick and g['max'] == 1:
+                # A tap: press now, release when the window passes without a second touch.
+                self._button(True)
+                self._tap_deadline = now + self.DRAG_WINDOW
+        elif kind == 'two':
+            if quick and g['max'] == 2:
                 self._mouse.click(left=False)
-        elif g['kind'] == 'pinch':
+        elif kind == 'pinch':
             self._mouse.key(VK_CONTROL, down=False)
 
     def _zoom(self, dd):
@@ -892,7 +958,14 @@ class Trackpad:
             self._mouse.move_relative(ix, iy)
         return ix, iy
 
-    def _scroll(self, dx, dy):
+    def _scroll(self, g, dx, dy):
+        # Rails: keep a scroll along one axis free of wobble on the other.
+        g['ax'] = g['ax'] * self.RAIL_DECAY + dx
+        g['ay'] = g['ay'] * self.RAIL_DECAY + dy
+        if abs(g['ax']) > self.RAIL_RATIO * abs(g['ay']):
+            dy = 0.0
+        elif abs(g['ay']) > self.RAIL_RATIO * abs(g['ax']):
+            dx = 0.0
         # Natural scrolling: the content follows the fingers, so fingers
         # moving down scroll the page up (wheel positive).
         self._wheel_v += dy * self.WHEEL_PER_PX
@@ -906,15 +979,19 @@ class Trackpad:
             self._mouse.wheel(ih, horizontal=True)
 
     def release(self):
-        """End any gesture: lift a dragged button, release Ctrl of a pinch."""
-        g = self._gesture
-        self._gesture = None
-        self._pos.clear()
-        self._edge_vec = (0.0, 0.0)
-        if g is not None and g['kind'] == 'drag':
-            self._mouse.button(left=True, down=False)
-        elif g is not None and g['kind'] == 'pinch':
-            self._mouse.key(VK_CONTROL, down=False)
+        """End everything: lift a held or dragged button, release Ctrl of a pinch."""
+        with self._lock:
+            g = self._gesture
+            self._gesture = None
+            self._pos.clear()
+            self._edge_vec = (0.0, 0.0)
+            button_down = (self._tap_deadline is not None
+                           or (g is not None and g['kind'] in ('drag', 'drag_or_tap')))
+            self._tap_deadline = None
+            if button_down:
+                self._button(False)
+            if g is not None and g['kind'] == 'pinch':
+                self._mouse.key(VK_CONTROL, down=False)
 
     def close(self):
         self.release()

@@ -532,12 +532,25 @@ class TrackpadGestures(MockInjection):
 
     def setUp(self):
         super().setUp()
+        self.pad = pen.Trackpad(pen.MouseInjector(), timer=False)      # no bounds: no edge motion
+
+    def with_edges(self):
         self.pad = pen.Trackpad(pen.MouseInjector(), bounds=self.BOUNDS, timer=False)
-        self.pad.drag_hold_time = 0.55
 
     def at(self, t, contacts, cancelled=()):
         self.clock.t = t
         self.pad.frame(contacts, cancelled)
+
+    def tick(self, t):
+        self.clock.t = t
+        self.pad.tick(t, 0.016)
+
+    def tap(self, t=0.00, x=100, y=100, pid=1):
+        """A quick tap; the left button is down afterwards, held open for a second touch."""
+        self.at(t, [(pid, x, y, True)])
+        self.at(t + 0.10, [(pid, x, y, False)])
+
+    # -- one finger ----------------------------------------------------------
 
     def test_one_finger_moves_cursor_without_clicking(self):
         self.at(0.00, [(1, 100, 100, True)])
@@ -555,43 +568,92 @@ class TrackpadGestures(MockInjection):
         self.at(0.02, [(1, 130, 100, True)])       # 30 px in one report
         self.assertGreater(self.mouse_events[0][1], 30 * pen.Trackpad.GAIN)
 
-    def test_tap_clicks(self):
-        self.at(0.00, [(1, 100, 100, True)])
-        self.at(0.10, [(1, 102, 100, False)])
-        self.assertEqual(self.mouse_flags(), [M_LDOWN, M_LUP])
-
     def test_slow_touch_is_not_a_tap(self):
         self.at(0.00, [(1, 100, 100, True)])
         self.at(0.50, [(1, 100, 100, False)])
         self.assertEqual(self.mouse_events, [])
+        self.assertFalse(self.pad._needs_ticks())
 
-    def test_tap_then_move_drags_after_leaving_the_double_click_rectangle(self):
+    def test_jitter_in_place_is_still_a_tap(self):
         self.at(0.00, [(1, 100, 100, True)])
-        self.at(0.10, [(1, 100, 100, False)])      # tap
-        self.at(0.20, [(2, 100, 100, True)])       # within the drag window: candidate, no button yet
-        self.at(0.25, [(2, 110, 100, True)])       # cursor moves 7 px: now the button goes down
-        self.at(0.30, [(2, 120, 100, True)])
-        self.at(0.60, [(2, 120, 100, False)])
-        self.assertEqual(self.mouse_flags(), [M_LDOWN, M_LUP, M_MOVE, M_LDOWN, M_MOVE, M_LUP])
+        for i in range(1, 12):                     # 11 reports wobbling 3 px around the landing point
+            self.at(0.015 * i, [(1, 100 + (3 if i % 2 else -3), 100, True)])
+        self.at(0.20, [(1, 100, 100, False)])
+        self.assertIn(M_LDOWN, self.mouse_flags())
+
+    # -- taps: the press is held open for a second touch ---------------------
+
+    def test_tap_presses_and_releases_when_the_window_passes(self):
+        self.tap()
+        self.assertEqual(self.mouse_flags(), [M_LDOWN])           # no click completed yet
+        self.assertTrue(self.pad._needs_ticks())
+        self.tick(0.30)
+        self.assertEqual(self.mouse_flags(), [M_LDOWN])
+        self.tick(0.10 + pen.Trackpad.DRAG_WINDOW + 0.01)
+        self.assertEqual(self.mouse_flags(), [M_LDOWN, M_LUP])
+        self.assertFalse(self.pad._needs_ticks())
+
+    def test_tap_then_touch_and_move_is_one_continuous_press(self):
+        self.tap()
+        self.at(0.20, [(2, 100, 100, True)])       # second touch: the same press continues
+        self.at(0.22, [(2, 104, 100, True)])       # still within tap distance: cursor kept still
+        self.assertEqual(self.mouse_flags(), [M_LDOWN])
+        self.at(0.25, [(2, 115, 100, True)])       # left the tap radius: dragging
+        self.at(0.30, [(2, 125, 100, True)])
+        self.tick(0.50)                            # the old tap deadline must not release the button
+        self.at(0.60, [(2, 125, 100, False)])
+        # One press, movement, one release: nothing is clicked before the drag.
+        self.assertEqual(self.mouse_flags(), [M_LDOWN, M_MOVE, M_MOVE, M_LUP])
 
     def test_quick_double_tap_is_a_double_click(self):
-        self.at(0.00, [(1, 100, 100, True)])
-        self.at(0.10, [(1, 100, 100, False)])
+        self.tap()
         self.at(0.20, [(2, 101, 100, True)])
         self.at(0.30, [(2, 101, 100, False)])      # lifted quickly without moving: second click
+        self.assertEqual(self.mouse_flags(), [M_LDOWN, M_LUP, M_LDOWN])
+        self.tick(0.30 + pen.Trackpad.DRAG_WINDOW + 0.01)
         self.assertEqual(self.mouse_flags(), [M_LDOWN, M_LUP, M_LDOWN, M_LUP])
 
-    def test_timer_promotes_held_candidate_without_reports(self):
-        self.at(0.00, [(1, 100, 100, True)])
-        self.at(0.10, [(1, 100, 100, False)])
+    def test_double_tap_then_drag_selects_from_the_second_press(self):
+        self.tap()
+        self.at(0.20, [(2, 100, 100, True)])
+        self.at(0.30, [(2, 100, 100, False)])      # double-click, second press held open
+        self.at(0.40, [(3, 100, 100, True)])
+        self.at(0.45, [(3, 140, 100, True)])
+        self.at(0.80, [(3, 140, 100, False)])
+        self.assertEqual(self.mouse_flags(), [M_LDOWN, M_LUP, M_LDOWN, M_MOVE, M_LUP])
+
+    def test_tap_and_hold_keeps_the_button_down_without_reports(self):
+        self.tap()
         self.at(0.20, [(2, 100, 100, True)])
         self.assertTrue(self.pad._needs_ticks())
-        self.pad.tick(0.60, 0.016)                 # no touch report, finger perfectly still
+        self.tick(0.50)                            # finger perfectly still, no touch reports
+        self.assertEqual(self.pad._gesture['kind'], 'drag')
+        self.tick(2.00)
+        self.assertEqual(self.mouse_flags(), [M_LDOWN])
+        self.at(2.50, [(2, 100, 100, False)])
         self.assertEqual(self.mouse_flags(), [M_LDOWN, M_LUP])
-        self.pad.tick(0.80, 0.016)                 # past the double-click time: button down
-        self.assertEqual(self.mouse_flags(), [M_LDOWN, M_LUP, M_LDOWN])
-        self.at(1.00, [(2, 100, 100, False)])
-        self.assertEqual(self.mouse_flags()[-1], M_LUP)
+
+    def test_touch_after_the_window_is_a_plain_move(self):
+        self.tap()
+        self.at(0.60, [(2, 100, 100, True)])       # the timer has not run, but the window is over
+        self.assertEqual(self.mouse_flags(), [M_LDOWN, M_LUP])
+        self.at(0.62, [(2, 120, 100, True)])
+        self.at(0.70, [(2, 120, 100, False)])
+        self.assertEqual(self.mouse_flags(), [M_LDOWN, M_LUP, M_MOVE])
+
+    def test_two_fingers_after_a_tap_finish_the_click_first(self):
+        self.tap()
+        self.at(0.20, [(2, 100, 100, True), (3, 140, 100, True)])
+        self.assertEqual(self.mouse_flags(), [M_LDOWN, M_LUP])
+
+    def test_second_finger_during_held_tap_finishes_the_click(self):
+        self.tap()
+        self.at(0.20, [(2, 100, 100, True)])
+        self.at(0.22, [(2, 100, 100, True), (3, 140, 100, True)])
+        self.assertEqual(self.mouse_flags(), [M_LDOWN, M_LUP])
+        self.assertEqual(self.pad._gesture['kind'], 'two')
+
+    # -- two fingers ---------------------------------------------------------
 
     def test_two_fingers_moving_together_scroll(self):
         self.at(0.00, [(1, 100, 100, True), (2, 140, 100, True)])
@@ -609,17 +671,49 @@ class TrackpadGestures(MockInjection):
         self.at(0.50, [(1, 120, 100, False), (2, 120, 140, False)])
         self.assertEqual(self.mouse_events, [('mouse', 0, 0, M_HWHEEL, -120)])
 
+    def test_horizontal_scroll_with_one_finger_leading_is_not_a_pinch(self):
+        # Fingers side by side; the left one starts moving three reports before
+        # the right one.  The gap between them changes, but they move the same way.
+        self.at(0.00, [(1, 500, 500, True), (2, 700, 500, True)])
+        for i in range(1, 15):
+            a, b = 5 * i, 5 * max(0, i - 3)
+            self.at(0.012 * i, [(1, 500 + a, 500, True), (2, 700 + b, 500, True)])
+        self.assertEqual(self.pad._gesture['kind'], 'scroll')
+        self.assertTrue(self.mouse_events)
+        self.assertEqual({e[3] for e in self.mouse_events if e[0] == 'mouse'}, {M_HWHEEL})
+        self.assertFalse([e for e in self.mouse_events if e[0] == 'key'])
+
+    def test_vertical_scroll_ignores_sideways_wobble(self):
+        self.at(0.00, [(1, 500, 500, True), (2, 700, 500, True)])
+        for i in range(1, 15):
+            wobble = 3 if i % 2 else -3
+            self.at(0.012 * i, [(1, 500 + wobble, 500 + 10 * i, True), (2, 700 + wobble, 500 + 10 * i, True)])
+        self.assertEqual({e[3] for e in self.mouse_events}, {M_WHEEL})
+
+    def test_diagonal_scroll_moves_both_axes(self):
+        self.at(0.00, [(1, 500, 500, True), (2, 700, 500, True)])
+        for i in range(1, 10):
+            self.at(0.012 * i, [(1, 500 + 8 * i, 500 + 8 * i, True), (2, 700 + 8 * i, 500 + 8 * i, True)])
+        self.assertEqual({e[3] for e in self.mouse_events}, {M_WHEEL, M_HWHEEL})
+
     def test_pinch_zooms_with_ctrl_wheel(self):
         self.at(0.00, [(1, 100, 100, True), (2, 140, 100, True)])
-        self.at(0.02, [(1, 90, 100, True), (2, 150, 100, True)])    # spread +20: pinch
-        self.at(0.04, [(1, 80, 100, True), (2, 160, 100, True)])    # +20 more
-        self.at(0.06, [(1, 85, 100, True), (2, 155, 100, True)])    # -10: zoom out
+        self.at(0.02, [(1, 90, 100, True), (2, 150, 100, True)])    # 10 px each: undecided
+        self.at(0.04, [(1, 80, 100, True), (2, 160, 100, True)])    # moving apart: pinch, gap +20
+        self.at(0.06, [(1, 85, 100, True), (2, 155, 100, True)])    # gap -10: zoom out
         self.at(0.50, [(1, 85, 100, False), (2, 155, 100, False)])
         self.assertEqual(self.mouse_events, [
             CTRL_DOWN,
-            ('mouse', 0, 0, M_WHEEL, 40), ('mouse', 0, 0, M_WHEEL, 40), ('mouse', 0, 0, M_WHEEL, -20),
+            ('mouse', 0, 0, M_WHEEL, 40), ('mouse', 0, 0, M_WHEEL, -20),
             CTRL_UP,
         ])
+
+    def test_pinch_with_one_finger_resting(self):
+        self.at(0.00, [(1, 500, 500, True), (2, 700, 500, True)])
+        for i in range(1, 8):
+            self.at(0.012 * i, [(1, 500, 500, True), (2, 700 + 6 * i, 500, True)])
+        self.assertEqual(self.pad._gesture['kind'], 'pinch')
+        self.assertEqual(self.mouse_events[0], CTRL_DOWN)
 
     def test_two_finger_tap_right_clicks(self):
         self.at(0.00, [(1, 100, 100, True), (2, 140, 100, True)])
@@ -630,7 +724,7 @@ class TrackpadGestures(MockInjection):
         self.at(0.00, [(1, 100, 100, True)])
         self.at(0.02, [(1, 110, 100, True)])
         self.at(0.04, [(1, 110, 100, True), (2, 150, 100, True)])   # second finger: re-reference
-        self.at(0.06, [(1, 110, 120, True), (2, 150, 120, True)])   # travel now 30: scroll
+        self.at(0.06, [(1, 110, 120, True), (2, 150, 120, True)])   # both travelled 20: scroll
         self.at(0.50, [(1, 110, 120, False), (2, 150, 120, False)])
         self.assertEqual(self.mouse_events, [('mouse', 7, 0, M_MOVE, 0), ('mouse', 0, 0, M_WHEEL, 120)])
 
@@ -642,44 +736,52 @@ class TrackpadGestures(MockInjection):
         self.at(0.50, [(2, 140, 160, False)])
         self.assertEqual(self.mouse_events, [('mouse', 0, 0, M_WHEEL, 120)])
 
+    # -- cancellation (palm, pen arriving) -----------------------------------
+
     def test_cancelled_touch_never_clicks(self):
         self.at(0.00, [(1, 100, 100, True)])
         self.at(0.05, [], cancelled=[1])           # palm detected, or pen arrived
         self.assertEqual(self.mouse_events, [])
-        self.at(0.20, [(2, 100, 100, True)])       # a new touch right after is a plain move, not a drag
-        self.at(0.30, [(2, 100, 100, False)])
-        self.assertEqual(self.mouse_flags(), [M_LDOWN, M_LUP])   # this one is a genuine tap
-
-    def test_cancelled_drag_still_releases_button(self):
-        self.at(0.00, [(1, 100, 100, True)])
-        self.at(0.10, [(1, 100, 100, False)])
-        self.at(0.20, [(1, 100, 100, True)])       # candidate
-        self.at(0.90, [(1, 100, 100, True)])       # held past the double-click time: button down
-        self.at(0.95, [], cancelled=[1])
-        self.assertEqual(self.mouse_flags(), [M_LDOWN, M_LUP, M_LDOWN, M_LUP])
-
-    def test_cancelled_candidate_presses_nothing(self):
-        self.at(0.00, [(1, 100, 100, True)])
-        self.at(0.10, [(1, 100, 100, False)])
-        self.at(0.20, [(1, 100, 100, True)])
-        self.at(0.25, [], cancelled=[1])
+        self.assertFalse(self.pad._needs_ticks())
+        self.tap(t=0.20, pid=2)                    # a genuine tap right after
+        self.tick(0.30 + pen.Trackpad.DRAG_WINDOW + 0.01)
         self.assertEqual(self.mouse_flags(), [M_LDOWN, M_LUP])
 
-    def test_double_tap_and_hold_drags_without_moving(self):
-        self.at(0.00, [(1, 100, 100, True)])
-        self.at(0.15, [(1, 100, 100, False)])      # tap
-        self.at(0.45, [(2, 100, 100, True)])       # second touch within the window: button down at once
-        self.at(1.50, [(2, 100, 100, True)])       # held still for a second: still dragging
-        self.at(1.60, [(2, 130, 100, True)])
-        self.at(2.00, [(2, 130, 100, False)])
-        self.assertEqual(self.mouse_flags(), [M_LDOWN, M_LUP, M_LDOWN, M_MOVE, M_LUP])
+    def test_cancelled_drag_releases_the_button(self):
+        self.tap()
+        self.at(0.20, [(2, 100, 100, True)])
+        self.at(0.25, [(2, 130, 100, True)])       # dragging
+        self.at(0.30, [], cancelled=[2])
+        self.assertEqual(self.mouse_flags(), [M_LDOWN, M_MOVE, M_LUP])
+        self.assertFalse(self.pad._needs_ticks())
+
+    def test_cancelled_second_touch_releases_without_a_double_click(self):
+        self.tap()
+        self.at(0.20, [(2, 100, 100, True)])
+        self.at(0.22, [], cancelled=[2])
+        self.assertEqual(self.mouse_flags(), [M_LDOWN, M_LUP])
+        self.assertFalse(self.pad._needs_ticks())
+
+    def test_palm_in_touch_loop_does_not_click_trackpad(self):
+        pad = pen.Trackpad(pen.MouseInjector(), timer=False)
+        packets = [
+            ev(EV_ABS, ABS_MT_TRACKING_ID, 1), ev(EV_ABS, ABS_MT_POSITION_X, 900), ev(EV_ABS, ABS_MT_POSITION_Y, 1100),
+            ev(EV_ABS, ABS_MT_TOUCH_MAJOR, 17), ev(EV_SYN, SYN_REPORT, 0),      # looks like a finger at first
+            ev(EV_ABS, ABS_MT_TOUCH_MAJOR, 52), ev(EV_ABS, ABS_MT_TOUCH_MINOR, 70), ev(EV_ABS, ABS_MT_PRESSURE, 194),
+            ev(EV_SYN, SYN_REPORT, 0),
+            ev(EV_ABS, ABS_MT_TRACKING_ID, -1), ev(EV_SYN, SYN_REPORT, 0),
+        ]
+        pen._touch_loop(FakeStream(packets), pad, lambda x, y: (x, y), lambda: False)
+        self.assertEqual(self.mouse_events, [])
+
+    # -- edge motion ---------------------------------------------------------
 
     def test_edge_motion_while_dragging(self):
-        self.at(0.00, [(1, 500, 500, True)])
-        self.at(0.10, [(1, 500, 500, False)])
-        self.at(0.20, [(1, 500, 500, True)])       # drag starts
+        self.with_edges()
+        self.tap(x=500, y=500)
+        self.at(0.20, [(1, 500, 500, True)])
         self.assertEqual(self.pad._edge_vec, (0.0, 0.0))
-        self.at(0.25, [(1, 1900, 500, True)])      # finger reaches the right border
+        self.at(0.25, [(1, 1900, 500, True)])      # finger reaches the right border: dragging there
         self.assertEqual(self.pad._edge_vec, (1.0, 0.0))
         self.mouse_events.clear()
         self.pad.edge_tick(0.1)                    # 0.1 s at 500 px/s
@@ -695,42 +797,55 @@ class TrackpadGestures(MockInjection):
         self.pad.edge_tick(0.1)
         self.assertEqual(self.mouse_events, [])
 
+    def test_edge_band_is_about_13_mm_wide(self):
+        self.with_edges()
+        zone = pen.Trackpad.EDGE_ZONE
+        self.assertGreaterEqual(zone, 100)         # a plane px is about 0.11 mm
+        w, h = self.BOUNDS
+        self.tap(x=500, y=500)
+        self.at(0.20, [(1, 500, 500, True)])
+        self.at(0.25, [(1, w - zone + 5, 500, True)])
+        self.assertEqual(self.pad._edge_vec, (1.0, 0.0))
+        self.at(0.30, [(1, w - zone - 5, 500, True)])
+        self.assertEqual(self.pad._edge_vec, (0.0, 0.0))
+        self.at(0.35, [(1, 500, zone - 5, True)])
+        self.assertEqual(self.pad._edge_vec, (0.0, -1.0))
+
     def test_no_edge_motion_when_just_moving(self):
+        self.with_edges()
         self.at(0.00, [(1, 500, 500, True)])
         self.at(0.05, [(1, 1900, 500, True)])
         self.assertEqual(self.pad._edge_vec, (0.0, 0.0))
 
-    def test_cancelled_drag_stops_edge_motion(self):
-        self.at(0.00, [(1, 500, 500, True)])
-        self.at(0.10, [(1, 500, 500, False)])
-        self.at(0.20, [(1, 10, 500, True)])        # candidate at the left border: no edge motion yet
+    def test_finger_held_at_the_border_starts_edge_motion_by_timer(self):
+        self.with_edges()
+        self.tap(x=10, y=500)
+        self.at(0.20, [(1, 10, 500, True)])        # second touch at the left border, perfectly still
         self.assertEqual(self.pad._edge_vec, (0.0, 0.0))
-        self.at(0.90, [(1, 10, 500, True)])        # held: drag, edge motion starts
+        self.tick(0.50)                            # held past the tap time: a drag
         self.assertEqual(self.pad._edge_vec, (-1.0, 0.0))
-        self.at(0.95, [], cancelled=[1])
+        self.assertEqual(self.mouse_flags(), [M_LDOWN, M_MOVE])     # the tick already moved the cursor
+        self.at(0.55, [], cancelled=[1])
         self.assertEqual(self.pad._edge_vec, (0.0, 0.0))
+        self.assertEqual(self.mouse_flags(), [M_LDOWN, M_MOVE, M_LUP])
 
-    def test_palm_in_touch_loop_does_not_click_trackpad(self):
-        pad = pen.Trackpad(pen.MouseInjector(), timer=False)
-        packets = [
-            ev(EV_ABS, ABS_MT_TRACKING_ID, 1), ev(EV_ABS, ABS_MT_POSITION_X, 900), ev(EV_ABS, ABS_MT_POSITION_Y, 1100),
-            ev(EV_ABS, ABS_MT_TOUCH_MAJOR, 17), ev(EV_SYN, SYN_REPORT, 0),      # looks like a finger at first
-            ev(EV_ABS, ABS_MT_TOUCH_MAJOR, 52), ev(EV_ABS, ABS_MT_TOUCH_MINOR, 70), ev(EV_ABS, ABS_MT_PRESSURE, 194),
-            ev(EV_SYN, SYN_REPORT, 0),
-            ev(EV_ABS, ABS_MT_TRACKING_ID, -1), ev(EV_SYN, SYN_REPORT, 0),
-        ]
-        pen._touch_loop(FakeStream(packets), pad, lambda x, y: (x, y), lambda: False)
-        self.assertEqual(self.mouse_events, [])
+    # -- shutdown ------------------------------------------------------------
 
-    def test_release_ends_drag_and_pinch(self):
-        self.at(0.00, [(1, 100, 100, True)])
-        self.at(0.10, [(1, 100, 100, False)])
-        self.at(0.20, [(1, 100, 100, True)])
-        self.at(0.90, [(1, 100, 100, True)])       # held: drag
+    def test_release_ends_held_tap_drag_and_pinch(self):
+        self.tap()
+        self.pad.release()                         # a tap's press still held open
+        self.assertEqual(self.mouse_flags(), [M_LDOWN, M_LUP])
+        self.assertFalse(self.pad._needs_ticks())
+
+        self.mouse_events.clear()
+        self.tap(t=1.00)
+        self.at(1.20, [(1, 100, 100, True)])
+        self.at(1.25, [(1, 140, 100, True)])       # dragging
         self.pad.release()
-        self.assertEqual(self.mouse_flags()[-1], M_LUP)
-        self.at(1.00, [(1, 100, 100, True), (2, 140, 100, True)])
-        self.at(1.02, [(1, 80, 100, True), (2, 160, 100, True)])
+        self.assertEqual(self.mouse_flags(), [M_LDOWN, M_MOVE, M_LUP])
+
+        self.at(2.00, [(1, 100, 100, True), (2, 140, 100, True)])
+        self.at(2.02, [(1, 80, 100, True), (2, 160, 100, True)])
         self.pad.release()
         self.assertEqual(self.mouse_flags()[-1], CTRL_UP)
 

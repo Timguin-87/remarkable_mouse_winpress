@@ -19,19 +19,25 @@ what the finger touch panel does:
   Windows and the apps handle pinch, pan, rotate and selection natively, so apps
   that treat pen input as ink (Whiteboard, OneNote) can be panned with a finger.
   Finger positions are absolute: a finger lands where the pen would.
-- **Trackpad**: fingers move the cursor relatively, like a laptop touchpad. One
-  finger moves, a tap clicks, a double tap with the second touch held drags (the
-  button stays down until that finger lifts; holding it at the panel's border
-  keeps the cursor moving in that direction so a drag can go further than the
-  panel), two fingers
-  scroll (the content follows the fingers), two fingers moving apart or together
-  zoom (sent as Ctrl+wheel, which is
-  what Windows sends for touchpad pinch), a two-finger tap right-clicks.
-  Windows has no way to feed its own precision-touchpad engine without a kernel
-  driver, so these gestures are recognised by remouse itself. The trackpad uses
-  the whole panel at one uniform scale (a circle on the panel is a circle on
-  screen) and follows the orientation setting; the monitor mapping mode and
-  padding do not apply to it.
+- **Trackpad**: fingers move the cursor relatively, like a laptop touchpad.
+  - *Taps* work the way Windows' own precision touchpads do ("tap twice and drag").
+    A tap presses the button and holds it open for 225 ms (the time measured on a
+    ThinkPad X9's touchpad with `tests/live_touchpad_probe.py`). If nothing
+    follows, it is released, and that is the click. If you touch again in that time
+    the same press continues: moving that finger drags, with nothing clicked first
+    (so Start menu folders and files can be dragged), and lifting it quickly makes a
+    double-click. The short delay on a plain click is the price, as on a laptop.
+  - *Edge motion*: while dragging, a finger within about 13 mm of the panel's border
+    keeps the cursor moving in that direction, so a drag can go further than the panel.
+  - *Two fingers* moving together scroll, vertically or horizontally (the content
+    follows the fingers, and a scroll along one axis stays on that axis); moving
+    against each other they zoom (sent as Ctrl+wheel, which is what Windows sends
+    for touchpad pinch); a two-finger tap right-clicks.
+  - Windows has no way to feed its own precision-touchpad engine without a kernel
+    driver, so these gestures are recognised by remouse itself. The trackpad uses
+    the whole panel at one uniform scale (a circle on the panel is a circle on
+    screen) and follows the orientation setting; the monitor mapping mode and
+    padding do not apply to it.
 - **Off**.
 
 In both modes touch is ignored while the pen is near the surface and briefly after
@@ -62,7 +68,18 @@ connected every key behaves normally.
 
 `tests/test_pen.py` and `tests/test_hotkeys.py` cover the pointer, trackpad and key
 logic without a tablet; `tests/live_pointer_check.py` and `tests/live_hotkey_check.py`
-inject into the real Windows input stack to show what it delivers.
+inject into the real Windows input stack to show what it delivers. `tests/live_touchpad_probe.py`
+records how the laptop's own touchpad times taps and drags, for tuning the trackpad
+mode to match it.
+
+## Elevated windows (Task Manager, Device Manager, ...)
+
+Windows does not let a normal program send input to a window that runs as
+administrator, so the pen stops working while such a window is in front.
+Use *Run as administrator...* in the tray menu (one UAC prompt), or run
+`Autostart_elevated.bat` once: it registers a scheduled task that starts
+`remouse-tray.exe` with administrator rights at logon without any prompt, and the
+tray item then uses that task too. `Autostart_elevated.bat remove` undoes it.
 
 ## Building the Windows tray exe
 

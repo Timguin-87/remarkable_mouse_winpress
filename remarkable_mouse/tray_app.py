@@ -9,10 +9,12 @@ switching profiles or changing settings never re-prompts for credentials.
 
 from __future__ import annotations
 
+import ctypes
 import json
 import logging
 import os
 import queue
+import subprocess
 import sys
 import threading
 from dataclasses import asdict, dataclass
@@ -51,6 +53,51 @@ _DEFAULT_KEY = os.path.expanduser("~/.ssh/remarkable")
 _SSH_CONFIG  = os.path.expanduser("~/.ssh/config")
 
 TOUCH_MODES = ("off", "touch", "trackpad")
+
+# Scheduled task registered by Autostart_elevated.bat: starts the exe with
+# administrator rights at logon, without a UAC prompt.
+TASK_NAME = "reMarkable Mouse"
+
+
+def _is_elevated() -> bool:
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def _run_hidden(args) -> int:
+    return subprocess.run(args, capture_output=True,
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).returncode
+
+
+def _scheduled_task_exists() -> bool:
+    try:
+        return _run_hidden(["schtasks", "/Query", "/TN", TASK_NAME]) == 0
+    except Exception:
+        return False
+
+
+def _launch_elevated() -> bool:
+    """
+    Start a new instance with administrator rights: through the scheduled
+    task when it is installed (no prompt), otherwise with a UAC prompt.
+    Windows does not let a normal process send input to elevated windows
+    (Task Manager, Device Manager, ...), so this is the way to reach them.
+    """
+    try:
+        if _scheduled_task_exists() and _run_hidden(["schtasks", "/Run", "/TN", TASK_NAME]) == 0:
+            return True
+    except Exception:
+        pass
+    if getattr(sys, "frozen", False):
+        exe, params = sys.executable, ""
+    else:
+        exe, params = sys.executable, f'"{os.path.abspath(sys.argv[0])}"'
+    try:
+        return ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, params, None, 1) > 32
+    except Exception:
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -966,6 +1013,11 @@ class TrayApp:
         ))
 
         yield pystray.Menu.SEPARATOR
+        if not _is_elevated():
+            yield pystray.MenuItem(
+                "Run as administrator…  (needed for admin windows such as Task Manager)",
+                self._run_as_admin,
+            )
         yield pystray.MenuItem("Exit", self._exit)
 
         # Left-click triggers the default item.  We post WM_RBUTTONUP to the
@@ -1012,6 +1064,18 @@ class TrayApp:
         self.disconnect()
         self._keys.stop()
         icon.stop()
+
+    def _run_as_admin(self, icon, item):
+        """Hand over to a new elevated instance and quit this one."""
+        if _launch_elevated():
+            self._exit(icon, item)
+        else:
+            self._dialogs.show_error(
+                "Could not run as administrator",
+                "Starting an elevated instance was cancelled or failed.\n\n"
+                "Run Autostart_elevated.bat once to register a scheduled task\n"
+                "that starts reMarkable Mouse elevated without prompts.",
+            )
 
     # ------------------------------------------------------------------
     # Entry point
