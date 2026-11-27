@@ -140,15 +140,15 @@ def main():
         parser.add_argument('--password', default=None, type=str, help="ssh password")
         parser.add_argument('--address', default='10.11.99.1', type=str, help="device address")
         parser.add_argument('--mode', default='fill', choices=['fit', 'fill', 'stretch'], help="""Scale setting.
-        Fit (default): take up the entire tablet, but not necessarily the entire monitor.
-        Fill: take up the entire monitor, but not necessarily the entire tablet.
+        Fit: take up the entire tablet, but not necessarily the entire monitor.
+        Fill (default): take up the entire monitor, but not necessarily the entire tablet.
         Stretch: take up both the entire tablet and monitor, but don't maintain aspect ratio.""")
         parser.add_argument('--orientation', default='right', choices=['top', 'left', 'right', 'bottom'], help="position of tablet buttons")
-        parser.add_argument('--monitor', default=0, type=int, metavar='NUM', help="monitor to output to")
+        parser.add_argument('--monitor', default=0, type=int, metavar='NUM', help="monitor to output to (default 0; -1 for all monitors combined)")
         parser.add_argument('--region', action='store_true', default=False, help="Use a GUI to position the output area. Overrides --monitor")
         parser.add_argument('--threshold', metavar='THRESH', default=600, type=int, help="stylus pressure threshold (default 600)")
         parser.add_argument('--evdev', action='store_true', default=False, help="use evdev to support pen pressure (requires root, Linux only)")
-        parser.add_argument('--pen', action='store_true', default=False, help="use pen input to support pen pressure in windows")
+        parser.add_argument('--pen', action='store_true', default=False, help="inject a Windows pen with pressure, tilt, hover and eraser (Windows only)")
         parser.add_argument('--touch', action='store_true', default=False, help="with --pen: also forward finger touches as Windows touch input")
         parser.add_argument('--trackpad', action='store_true', default=False, help="with --pen: use finger touches as a trackpad (relative cursor, tap to click, two-finger scroll and pinch)")
         parser.add_argument('--eraser-key', type=str, default=None, metavar='KEY', help="with --pen: key that turns the pen into an eraser (e.g. tab, f8, capslock)")
